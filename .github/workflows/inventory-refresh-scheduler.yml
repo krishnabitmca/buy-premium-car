@@ -25,6 +25,15 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Require canonical production inventory database
+        id: production_db
+        env:
+          SOURCE_INTELLIGENCE_DATABASE_URL: ${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}
+        run: |
+          if [ -z "$SOURCE_INTELLIGENCE_DATABASE_URL" ]; then
+            echo "::error::Production inventory database is required"
+            exit 1
+          fi
       - name: Schedule refresh work
         env:
           SOURCE_INTELLIGENCE_DATABASE_URL: ${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}
@@ -44,12 +53,12 @@ jobs:
           python -m src.inventory_refresh_worker --continuations-only --limit 2 || failed=1
           exit "$failed"
       - name: Renew existing listings and expire stale offers
-        if: always()
+        if: always() && steps.production_db.outcome == 'success'
         env:
           SOURCE_INTELLIGENCE_DATABASE_URL: ${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}
         run: python -m src.inventory_lifecycle --limit 10 --report coverage/inventory-lifecycle.json
       - name: Upload inventory lifecycle evidence
-        if: always()
+        if: always() && steps.production_db.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: inventory-lifecycle-${{ github.run_number }}
@@ -57,12 +66,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Measure coverage gaps and worker capacity
-        if: always()
+        if: always() && steps.production_db.outcome == 'success'
         env:
           SOURCE_INTELLIGENCE_DATABASE_URL: ${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}
         run: python -m src.inventory_coverage --operations-only --output coverage/operations.json --markdown coverage/operations.md
       - name: Upload coverage operations evidence
-        if: always()
+        if: always() && steps.production_db.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: coverage-operations-${{ github.run_number }}
@@ -72,7 +81,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Refresh derived Elasticsearch inventory
-        if: always()
+        if: always() && steps.production_db.outcome == 'success'
         env:
           SOURCE_INTELLIGENCE_DATABASE_URL: ${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}
           CARSCANNER_ELASTICSEARCH_URL: https://my-elasticsearch-project-e2727c.es.us-east4.gcp.elastic.cloud

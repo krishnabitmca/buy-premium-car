@@ -126,7 +126,22 @@ def test_daily_acquisition_uses_only_canonical_production_inventory_database():
     workflow = yaml.safe_load(workflow_text)
     steps = workflow['jobs']['crawl']['steps']
     db_steps = [step for step in steps if 'SOURCE_INTELLIGENCE_DATABASE_URL' in step.get('env', {})]
-    assert len(db_steps) == 2
+    assert len(db_steps) == 3
     for step in db_steps:
         assert step['env']['SOURCE_INTELLIGENCE_DATABASE_URL'] == '${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}', step['name']
     assert 'secrets.CARSCANNER_FREE_TEST_DATABASE_URL' not in workflow_text
+
+
+@pytest.mark.parametrize('path,job', [('.github/workflows/inventory-refresh-scheduler.yml','schedule'), ('.github/workflows/daily-crawl.yml','crawl')])
+def test_production_workflow_checks_secret_before_inventory_and_guards_always_steps(path, job):
+    steps = yaml.safe_load(Path(path).read_text(encoding='utf-8'))['jobs'][job]['steps']
+    guard = next(s for s in steps if s.get('id') == 'production_db')
+    guard_index = steps.index(guard)
+    assert guard['env']['SOURCE_INTELLIGENCE_DATABASE_URL'] == '${{ secrets.SOURCE_INTELLIGENCE_DATABASE_URL }}'
+    assert '[ -z "$SOURCE_INTELLIGENCE_DATABASE_URL" ]' in guard['run']
+    assert 'exit 1' in guard['run']
+    for step in steps:
+        if 'SOURCE_INTELLIGENCE_DATABASE_URL' in step.get('env', {}) and step is not guard:
+            assert steps.index(step) > guard_index
+        if 'always()' in step.get('if', ''):
+            assert "steps.production_db.outcome == 'success'" in step['if']
