@@ -11,6 +11,7 @@ import logging
 import json
 import os
 import re
+import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
@@ -155,7 +156,26 @@ def _defer_ingestion_on_lock_contention(cur, conn, job: dict[str, Any]) -> dict[
     )
     changed = cur.rowcount
     conn.commit()
-    return {"deferred": 1} if changed else {"superseded": 1}
+    return {"deferred": 1, "deferred_ingestion_lock": 1} if changed else {"superseded": 1}
+
+
+def _acquire_ingestion_lock(cur) -> bool:
+    """Retry short-lived contention without blocking on an advisory lock.
+
+    Four nonblocking attempts, at most 1.75s requested sleep in total.
+    No queue row is locked or canonical inventory written until acquisition;
+    the caller then checks the exact claim fence before committing.
+    """
+    for delay in (0, 0.25, 0.5, 1.0):
+        if delay:
+            time.sleep(delay)
+        cur.execute("select pg_try_advisory_xact_lock(731912, 1) as acquired")
+        row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("advisory lock query returned no row")
+        if (row["acquired"] if isinstance(row, dict) else row[0]):
+            return True
+    return False
 
 
 def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
@@ -186,7 +206,7 @@ def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
                     where refresh_id=%s and status='running' and attempt_count=%s and started_at=%s""",
                     (job['refresh_id'],job['attempt_count'],job['started_at']))
                 conn.commit()
-            return {'deferred':1}
+            return {'deferred': 1, 'deferred_domain_lease': 1}
         adapter = BuiltinMarketplaceAdapter(source)
         result = adapter.fetch(
             AdapterRequest(
@@ -232,14 +252,7 @@ def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
             # Never block on another worker's ingestion transaction until the
             # database statement timeout. A contended lock means "retry later",
             # not "source failed"; no inventory mutation has happened yet.
-            cur.execute("select pg_try_advisory_xact_lock(731912, 1) as acquired")
-            lock_row = cur.fetchone()
-            # Production uses psycopg dict_row; positional indexing raises KeyError.
-            # A missing row is an unexpected database failure, not contention.
-            if lock_row is None:
-                raise RuntimeError("advisory lock query returned no row")
-            acquired = lock_row["acquired"] if isinstance(lock_row, dict) else lock_row[0]
-            if not acquired:
+            if not _acquire_ingestion_lock(cur):
                 return _defer_ingestion_on_lock_contention(cur, conn, job)
             cur.execute("""select refresh_id from inventory_refresh_queue where refresh_id=%s
                 and status='running' and attempt_count=%s and started_at=%s for update""",
@@ -333,6 +346,10 @@ def run_batch(limit: int = 10, *, brands=None, source_names=None, baseline_only=
                 result = process_job(jobs[0])
                 key = 'deferred' if result.get('deferred') else 'superseded' if result.get('superseded') else 'completed'
                 local[key] = local.get(key, 0) + 1
+                if key == 'deferred':
+                    # Bounded aggregate reason counts; no source URLs or raw job metadata.
+                    for reason in ('deferred_domain_lease', 'deferred_ingestion_lock'):
+                        local[reason] = local.get(reason, 0) + int(result.get(reason, 0))
                 if key == 'completed':
                     for metric in ('pages_fetched', 'listings_extracted', 'listings_unpersisted', 'traversals_pending'):
                         local[metric] = local.get(metric, 0) + result.get(metric, 0)
@@ -353,6 +370,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--workers", type=int, default=1, help="Parallel source lanes (max 4); domain leases still apply")
+    parser.add_argument("--fail-on-all-deferred", action="store_true",
+                        help="Exit nonzero when claimed jobs defer without completion; idle queues still succeed")
     parser.add_argument('--brand',action='append',help='Limit recovery work to this make; repeatable')
     parser.add_argument('--source',action='append',help='Limit recovery to verified source names; repeatable')
     parser.add_argument('--baseline-only',action='store_true',help='Process India-wide make scans, excluding model/location demand jobs')
@@ -368,6 +387,9 @@ def main() -> None:
     print(result)
     if result["failed"]:
         raise SystemExit(1)
+    if args.fail_on_all_deferred and result.get("deferred", 0) > 0 and result.get("completed", 0) == 0:
+        log.error("Refresh deferred without any completed job; no inventory progress")
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

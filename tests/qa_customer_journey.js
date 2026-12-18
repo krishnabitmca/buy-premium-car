@@ -86,13 +86,29 @@ async function selectBrandModel(page,brand,model){
     const options=await page.locator('#model option').allTextContents();
     throw new Error('Model not selectable: '+brand+' / '+model+'; displayed options='+JSON.stringify(options.slice(0,80))+'; '+errText(error));
   }
-  await page.selectOption("#model",{label:model});
+  // A successful search must not hide promotional/listing labels in the model selector.
+  // Keep this aligned with the narrow catalog guard; do not reject legitimate trims.
+  const options=await page.locator("#model option").allTextContents();
+  const polluted=options.filter(label=>/^(?:just\s+added\b|(?:used|pre[- ]?owned|demo|certified)\s+)/i.test(label.trim()));
+  if(polluted.length)throw new Error("Non-model labels in "+brand+" model selector: "+JSON.stringify(polluted.slice(0,5)));
+  // Use the exact option value matching the same case-insensitive identity
+  // predicate above; a display label such as CITY is still the City model.
+  const matches=await page.locator("#model option").evaluateAll((options,expected)=>
+    options.filter(option=>option.textContent.trim().toLowerCase()===expected.toLowerCase())
+      .map(option=>({value:option.value,label:option.textContent.trim()})),model);
+  if(matches.length!==1||!matches[0].value)
+    throw new Error("Ambiguous or missing exact model option: "+brand+" / "+model);
+  await page.selectOption("#model",{value:matches[0].value});
+  const selected=await page.locator("#model option:checked").textContent();
+  if(selected.trim().toLowerCase()!==model.toLowerCase())
+    throw new Error("Selected model identity mismatch: "+brand+" / "+model);
 }
 
 async function runSearch(page,spec){
-  let searchResponse=null;
+  let searchResponse=null,searchStatus=null;
   const handler=async r=>{
     if(new URL(r.url()).pathname==="/api/search"&&r.request().method()==="POST"){
+      searchStatus=r.status();
       try{searchResponse=await r.json();}catch(_){}
     }
   };
@@ -108,8 +124,9 @@ async function runSearch(page,spec){
   page.off("response",handler);
 
   const body=await page.locator("body").innerText();
-  if(/Live search is currently unavailable|Live models unavailable|Unexpected error|Search failed|Application error/i.test(body))
-    throw new Error("customer-facing error text detected");
+  const errorText=body.match(/Live search is currently unavailable|Live models unavailable|Unexpected error|Search failed|Application error/i);
+  if(errorText)throw new Error("customer-facing error text detected: "+errorText[0]+
+    "; search HTTP status="+String(searchStatus));
   if(!searchResponse)throw new Error("did not capture /api/search response");
 
   const validModes=["live","inventory","inventory_partial","live_coverage_fallback","live_fallback"];

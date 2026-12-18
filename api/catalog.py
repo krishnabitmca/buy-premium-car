@@ -17,6 +17,12 @@ _NON_MODEL_NAMES = {
     "compare","accessories","view all models","all models",
 }
 
+# Listing condition and promotional labels are not canonical vehicle model names.
+# Preserve genuine family/trim labels; this only rejects unambiguous prefixes.
+_PROMOTIONAL_MODEL_PREFIX = re.compile(
+    r"^(?:just\s+added\b|(?:used|pre[- ]?owned|demo|certified)\s+)", re.I
+)
+
 # Public catalogue metadata only. Never cache listing prices or availability.
 _model_cache=OrderedDict()
 _model_cache_lock=threading.Lock()
@@ -74,11 +80,20 @@ def observed_models(brand):
     try:
         with _connect(checkout_timeout=2) as conn,conn.cursor() as cur:
             cur.execute("set local statement_timeout='1000ms'")
-            cur.execute("""select distinct v.model as name from vehicles v
-                where lower(v.brand)=lower(%s) and length(v.model) between 1 and 100
-                and exists(select 1 from listings l join sources s using(source_id)
-                    where l.vehicle_id=v.vehicle_id and s.enabled and l.last_verified_at is not null)
-                order by v.model limit 500""",(brand,))
+            # Probe listing evidence once per distinct brand/model, using the existing
+            # brand/model index; preserve case-insensitive brand and historical evidence.
+            cur.execute("""with candidates as materialized (
+                    select distinct brand, model from vehicles
+                    where lower(brand)=lower(%s) and length(model) between 1 and 100
+                )
+                select distinct c.model as name from candidates c
+                where exists(
+                    select 1 from vehicles v join listings l on l.vehicle_id=v.vehicle_id
+                    join sources s using(source_id)
+                    where v.brand=c.brand and v.model=c.model
+                    and s.enabled and l.last_verified_at is not null
+                )
+                order by c.model limit 500""",(brand,))
             rows=[{'name':row['name'],'catalog_verified':'observed_inventory'} for row in cur.fetchall()]
         return _observed_model_names(brand,rows)
     except Exception as exc:
@@ -104,22 +119,28 @@ def _observed_model_names(brand,rows):
     return _sanitize_models([*derived,*rows])
 
 
-def _cache_models(key,models,ttl=900,*,merge=False):
+def _cache_models(key,models,ttl=900,*,merge=False,preserve_expiry=False):
     with _model_cache_lock:
+        previous=_model_cache.get(key)
         if merge:
-            previous=_model_cache.get(key)
             # A slow external response must not replace a newer observed lookup
             # or its canonical family spelling with captured older metadata.
             models=_sanitize_models([*(previous[1] if previous else []),*models])
-        _model_cache[key]=(time.monotonic()+ttl,models)
+        expiry=previous[0] if preserve_expiry and previous else time.monotonic()+ttl
+        _model_cache[key]=(expiry,models)
         _model_cache.move_to_end(key)
         while len(_model_cache)>64:_model_cache.popitem(last=False)
 
 
-def _refresh_models(key,brand,observed):
+def _refresh_models(key,brand,observed,observed_failed=False):
     try:
         models=_sanitize_models([*live_models(brand),*observed])
-        if models:_cache_models(key,models,merge=True)
+        if models:
+            # External metadata is useful even if the observed lookup failed,
+            # but it must not postpone the short observed retry. A newer
+            # successful observed lookup retains its own expiry.
+            _cache_models(key,models,ttl=1 if observed_failed else 900,merge=True,
+                          preserve_expiry=observed_failed)
         else:
             with _model_cache_lock:previous=_model_cache.get(key)
             if previous is None:_cache_models(key,[],ttl=30)
@@ -142,7 +163,7 @@ def _load_observed_models(key,brand):
             enrich=key not in _enrichment_pending and len(_enrichment_pending)<16
             if enrich:_enrichment_pending.add(key)
         if enrich:
-            try:_model_refresh.submit(_refresh_models,key,brand,observed)
+            try:_model_refresh.submit(_refresh_models,key,brand,observed,failed)
             except Exception:
                 with _model_cache_lock:_enrichment_pending.discard(key)
     finally:
@@ -176,7 +197,7 @@ def _sanitize_models(models):
             continue
         name=" ".join(str(item.get("name") or "").split()).strip()
         url=str(item.get("url") or "").strip()
-        if not name or name.lower() in _NON_MODEL_NAMES:
+        if not name or name.lower() in _NON_MODEL_NAMES or _PROMOTIONAL_MODEL_PREFIX.match(name):
             continue
         path=urlparse(url).path.lower().rstrip("/")
         if any(token in path.split("/") for token in {
