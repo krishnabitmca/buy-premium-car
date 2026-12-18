@@ -31,7 +31,7 @@ jobs:
       - name: Python syntax checks
         run: python -m py_compile api/search.py api/catalog.py src/live_marketplaces.py src/source_adapters.py src/inventory_refresh_worker.py src/used_inventory_frontier.py
       - name: Hosted navigation retry unit tests
-        run: node --test tests/test_hosted_navigation.js
+        run: node --test tests/test_hosted_navigation.js tests/test_read_only_fetch.js
       - name: Parser diagnostic security regression tests
         run: python -m unittest -v tests.test_source_diagnostic_sanitization
       - name: Parser smoke tests

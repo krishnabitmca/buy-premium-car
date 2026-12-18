@@ -96,9 +96,13 @@ async function readOnlyFetch(url,options={}){
  // Retry only these read-only contracts; never replay watch/AI mutations.
  const path=new URL(url,location.href).pathname;
  const retryable=(path==='/api/catalog'&&(!options.method||options.method==='GET'))||(['/api/search','/api/shortlist'].includes(path)&&options.method==='POST');
+ // Search can outlast a short admission-control burst. Retry only an explicit
+ // 503 Retry-After, within the existing 45s search AbortController deadline.
+ // Other read-only calls keep their original retry budget; writes never retry.
+ const maxRetries=path==='/api/search'&&options.method==='POST'?10:5;
  for(let attempt=0;;attempt++){
   const response=await fetch(url,options);
-  if(response.status!==503||!retryable||attempt>=5)return response;
+  if(response.status!==503||!retryable||attempt>=maxRetries)return response;
   const seconds=Number(response.headers.get('Retry-After'));
   if(!Number.isFinite(seconds)||seconds<=0||seconds>2)return response;
   await response.body?.cancel();
