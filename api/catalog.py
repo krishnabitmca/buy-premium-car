@@ -80,11 +80,20 @@ def observed_models(brand):
     try:
         with _connect(checkout_timeout=2) as conn,conn.cursor() as cur:
             cur.execute("set local statement_timeout='1000ms'")
-            cur.execute("""select distinct v.model as name from vehicles v
-                where lower(v.brand)=lower(%s) and length(v.model) between 1 and 100
-                and exists(select 1 from listings l join sources s using(source_id)
-                    where l.vehicle_id=v.vehicle_id and s.enabled and l.last_verified_at is not null)
-                order by v.model limit 500""",(brand,))
+            # Probe listing evidence once per distinct brand/model, using the existing
+            # brand/model index; preserve case-insensitive brand and historical evidence.
+            cur.execute("""with candidates as materialized (
+                    select distinct brand, model from vehicles
+                    where lower(brand)=lower(%s) and length(model) between 1 and 100
+                )
+                select distinct c.model as name from candidates c
+                where exists(
+                    select 1 from vehicles v join listings l on l.vehicle_id=v.vehicle_id
+                    join sources s using(source_id)
+                    where v.brand=c.brand and v.model=c.model
+                    and s.enabled and l.last_verified_at is not null
+                )
+                order by c.model limit 500""",(brand,))
             rows=[{'name':row['name'],'catalog_verified':'observed_inventory'} for row in cur.fetchall()]
         return _observed_model_names(brand,rows)
     except Exception as exc:
