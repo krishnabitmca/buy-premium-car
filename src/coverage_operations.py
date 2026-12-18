@@ -238,6 +238,44 @@ def summarize(facts,sources,jobs,runs,*,now=None,renewal_limit=10,interval_minut
             completeness='No independent eligible-listing benchmark has established market coverage percentages.'))
 
 
+def _listing_facts(cur,cap,eligible,reasons,*,batch_size=2000):
+    """Bound each expensive latest-observation query within one read-only snapshot.
+
+    Advance using the raw listing IDs, not joined rows: an unmatched vehicle or
+    source must not silently terminate pagination. Keep the exact latest
+    observation ordering, eligibility predicates, and all exclusion reasons.
+    """
+    if not 1<=batch_size<=10000:
+        raise ValueError('Invalid listing fact batch size')
+    facts=[]
+    after=None
+    while True:
+        if after is None:
+            cur.execute("""select listing_id from listings order by listing_id limit %s""",(batch_size,))
+        else:
+            cur.execute("""select listing_id from listings where listing_id>%s
+                           order by listing_id limit %s""",(after,batch_size))
+        ids=[r['listing_id'] for r in cur.fetchall()]
+        if not ids:break
+        after=ids[-1]
+        cur.execute("""select s.name as source,l.listing_id,l.url,l.status,l.condition as listing_condition,
+            v.vehicle_id,v.brand,v.model,v.condition,l.last_verified_at,
+            coalesce(nullif(trim(l.seller_city),''),nullif(trim(v.seller_city),'')) as seller_location_label,
+            coalesce(o.snapshot->>'price_basis','unspecified') as price_basis,
+            coalesce(("""+eligible+""" and o.vehicle_id=v.vehicle_id),false) as eligible,
+            """+reasons+""" as exclusion_reasons,
+            r.status as renewal_status,r.due_at,r.last_outcome
+            from listings l join vehicles v using(vehicle_id)
+            left join lateral(select observation.* from vehicle_observations observation where observation.listing_id=l.listing_id
+                order by observed_at desc,observation_id desc limit 1) o on true
+            join sources s on s.source_id=coalesce(o.source_id,l.source_id)
+            left join inventory_listing_refresh r on r.listing_id=l.listing_id
+            where l.listing_id=any(%s::uuid[])""",(cap,cap,cap,cap,ids))
+        facts.extend(dict(r) for r in cur.fetchall())
+        if len(ids)<batch_size:break
+    return facts
+
+
 def operations_report(*,renewal_limit=10,interval_minutes=15):
     require_database()
     cap=global_expiry_minutes()
@@ -255,19 +293,7 @@ def operations_report(*,renewal_limit=10,interval_minutes=15):
             array(select lower(capability_value) from source_capabilities sc where sc.source_id=s.source_id
                 and sc.capability_type='condition') as conditions from sources s order by s.name""")
         sources=[dict(r) for r in cur.fetchall()]
-        cur.execute("""select s.name as source,l.listing_id,l.url,l.status,l.condition as listing_condition,
-            v.vehicle_id,v.brand,v.model,v.condition,l.last_verified_at,
-            coalesce(nullif(trim(l.seller_city),''),nullif(trim(v.seller_city),'')) as seller_location_label,
-            coalesce(o.snapshot->>'price_basis','unspecified') as price_basis,
-            coalesce(("""+eligible+""" and o.vehicle_id=v.vehicle_id),false) as eligible,
-            """+reasons+""" as exclusion_reasons,
-            r.status as renewal_status,r.due_at,r.last_outcome
-            from listings l join vehicles v using(vehicle_id)
-            left join lateral(select observation.* from vehicle_observations observation where observation.listing_id=l.listing_id
-                order by observed_at desc,observation_id desc limit 1) o on true
-            join sources s on s.source_id=coalesce(o.source_id,l.source_id)
-            left join inventory_listing_refresh r on r.listing_id=l.listing_id""",(cap,cap,cap,cap))
-        facts=[dict(r) for r in cur.fetchall()]
+        facts=_listing_facts(cur,cap,eligible,reasons)
         cur.execute("""select s.name as source,q.brand,q.model,q.condition,q.status,q.requested_at,q.started_at,q.completed_at,q.last_error,
             q.metadata->'last_scan_evidence' as scan_evidence,q.metadata->'continuation' as continuation,
             q.metadata->'advertised_model_count' as advertised_model_count,
