@@ -11,6 +11,7 @@ import logging
 import json
 import os
 import re
+import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
@@ -158,6 +159,25 @@ def _defer_ingestion_on_lock_contention(cur, conn, job: dict[str, Any]) -> dict[
     return {"deferred": 1, "deferred_ingestion_lock": 1} if changed else {"superseded": 1}
 
 
+def _acquire_ingestion_lock(cur) -> bool:
+    """Retry short-lived contention without blocking on an advisory lock.
+
+    Four nonblocking attempts, at most 1.75s requested sleep in total.
+    No queue row is locked or canonical inventory written until acquisition;
+    the caller then checks the exact claim fence before committing.
+    """
+    for delay in (0, 0.25, 0.5, 1.0):
+        if delay:
+            time.sleep(delay)
+        cur.execute("select pg_try_advisory_xact_lock(731912, 1) as acquired")
+        row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("advisory lock query returned no row")
+        if (row["acquired"] if isinstance(row, dict) else row[0]):
+            return True
+    return False
+
+
 def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
     from .live_marketplaces import _query_parts
     brand=job.get('brand') or ''
@@ -232,14 +252,7 @@ def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
             # Never block on another worker's ingestion transaction until the
             # database statement timeout. A contended lock means "retry later",
             # not "source failed"; no inventory mutation has happened yet.
-            cur.execute("select pg_try_advisory_xact_lock(731912, 1) as acquired")
-            lock_row = cur.fetchone()
-            # Production uses psycopg dict_row; positional indexing raises KeyError.
-            # A missing row is an unexpected database failure, not contention.
-            if lock_row is None:
-                raise RuntimeError("advisory lock query returned no row")
-            acquired = lock_row["acquired"] if isinstance(lock_row, dict) else lock_row[0]
-            if not acquired:
+            if not _acquire_ingestion_lock(cur):
                 return _defer_ingestion_on_lock_contention(cur, conn, job)
             cur.execute("""select refresh_id from inventory_refresh_queue where refresh_id=%s
                 and status='running' and attempt_count=%s and started_at=%s for update""",
