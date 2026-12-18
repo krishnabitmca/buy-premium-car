@@ -215,9 +215,9 @@ def test_live_catalogue_success_does_not_mask_failed_observed_lookup(monkeypatch
         return [{'name':old_model,'catalog_verified':'observed_inventory'}]
     monkeypatch.setattr(catalog,'observed_models',observed)
     monkeypatch.setattr(catalog,'live_models',lambda _:[{'name':current_model}])
-    assert [row['name'] for row in catalog.catalog_models(brand)] == [current_model]
+    with pytest.raises(catalog.CatalogPending):catalog.catalog_models(brand)
     clock[0]=100.5
-    catalog.catalog_models(brand)
+    with pytest.raises(catalog.CatalogPending):catalog.catalog_models(brand)
     assert len(calls)==1
     clock[0]=101.1
     rows=catalog.catalog_models(brand)
@@ -238,3 +238,34 @@ def test_delayed_external_after_observed_failure_preserves_newer_success_expiry(
     catalog._refresh_models(key,'Skoda',[],True)
     assert catalog._model_cache[key][0]==1001.1
     assert {row['name'] for row in catalog.catalog_models('Skoda')}=={'Octavia','Octavia RS'}
+
+
+def test_failed_observed_lookup_keeps_previously_observed_metadata_selectable(monkeypatch):
+    clock=[100]
+    monkeypatch.setattr(catalog.time,'monotonic',lambda:clock[0])
+    catalog._cache_models('mahindra',[{'name':'XUV700','catalog_verified':'observed_inventory'}],ttl=1)
+    clock[0]=102
+    def unavailable(_):raise catalog.ObservedCatalogUnavailable()
+    monkeypatch.setattr(catalog,'observed_models',unavailable)
+    monkeypatch.setattr(catalog,'live_models',lambda _:[{'name':'XUV 7XO'}])
+    assert {row['name'] for row in catalog.catalog_models('Mahindra')}=={'XUV700','XUV 7XO'}
+
+
+def test_delayed_successful_enrichment_cannot_extend_newer_failed_observed_retry(monkeypatch):
+    key='mahindra';clock=[100]
+    monkeypatch.setattr(catalog.time,'monotonic',lambda:clock[0])
+    catalog._cache_models(key,[],ttl=1)
+    def delayed(_):
+        clock[0]=102
+        catalog._cache_models(key,[],ttl=1,observed_pending=True)
+        return [{'name':'XUV 7XO'}]
+    monkeypatch.setattr(catalog,'live_models',delayed)
+    catalog._refresh_models(key,'Mahindra',[])
+    assert catalog._model_cache[key][0]==103
+    with pytest.raises(catalog.CatalogPending):catalog.catalog_models('Mahindra')
+
+
+def test_successful_empty_observed_lookup_still_allows_external_metadata(monkeypatch):
+    monkeypatch.setattr(catalog,'observed_models',lambda _:[])
+    monkeypatch.setattr(catalog,'live_models',lambda _:[{'name':'Example Model'}])
+    assert catalog.catalog_models('Example')==[{'name':'Example Model','slug':'example-model'}]

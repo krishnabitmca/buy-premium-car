@@ -119,15 +119,17 @@ def _observed_model_names(brand,rows):
     return _sanitize_models([*derived,*rows])
 
 
-def _cache_models(key,models,ttl=900,*,merge=False,preserve_expiry=False):
+def _cache_models(key,models,ttl=900,*,merge=False,preserve_expiry=False,observed_pending=None):
     with _model_cache_lock:
         previous=_model_cache.get(key)
         if merge:
             # A slow external response must not replace a newer observed lookup
             # or its canonical family spelling with captured older metadata.
             models=_sanitize_models([*(previous[1] if previous else []),*models])
-        expiry=previous[0] if preserve_expiry and previous else time.monotonic()+ttl
-        _model_cache[key]=(expiry,models)
+        pending=previous[2] if previous and merge else bool(observed_pending)
+        # Slow enrichment cannot hide a newer failed observed lookup or extend its retry.
+        expiry=previous[0] if previous and (preserve_expiry or (merge and previous[2])) else time.monotonic()+ttl
+        _model_cache[key]=(expiry,models,pending)
         _model_cache.move_to_end(key)
         while len(_model_cache)>64:_model_cache.popitem(last=False)
 
@@ -140,7 +142,7 @@ def _refresh_models(key,brand,observed,observed_failed=False):
             # but it must not postpone the short observed retry. A newer
             # successful observed lookup retains its own expiry.
             _cache_models(key,models,ttl=1 if observed_failed else 900,merge=True,
-                          preserve_expiry=observed_failed)
+                          preserve_expiry=observed_failed,observed_pending=observed_failed)
         else:
             with _model_cache_lock:previous=_model_cache.get(key)
             if previous is None:_cache_models(key,[],ttl=30)
@@ -158,7 +160,8 @@ def _load_observed_models(key,brand):
         try:observed=_sanitize_models(observed_models(brand))
         except Exception:observed=[];failed=True
         with _model_cache_lock:previous=_model_cache.get(key)
-        _cache_models(key,observed or (previous[1] if previous else []),ttl=900 if observed else (1 if failed else 30))
+        _cache_models(key,observed or (previous[1] if previous else []),ttl=900 if observed else (1 if failed else 30),
+                      observed_pending=failed)
         with _model_cache_lock:
             enrich=key not in _enrichment_pending and len(_enrichment_pending)<16
             if enrich:_enrichment_pending.add(key)
@@ -184,6 +187,12 @@ def catalog_models(brand):
     with _model_cache_lock:
         cached=_model_cache.get(key)
         if cached and cached[1]:
+            # An external-only catalogue after a failed observed lookup is incomplete.
+            # Keep the existing Retry-After contract so the browser does not freeze
+            # discontinued models out of its dropdown. Historical observed metadata
+            # can still be served during transient failures; it is not stock proof.
+            if cached[2] and not any(row.get('catalog_verified')=='observed_inventory' for row in cached[1]):
+                raise CatalogPending('Observed model metadata is warming; retry shortly')
             _model_cache.move_to_end(key)
             return [dict(row) for row in cached[1]]
     raise CatalogPending('Model metadata is warming; retry shortly')
