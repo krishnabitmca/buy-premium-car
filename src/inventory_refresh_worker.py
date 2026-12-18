@@ -155,7 +155,7 @@ def _defer_ingestion_on_lock_contention(cur, conn, job: dict[str, Any]) -> dict[
     )
     changed = cur.rowcount
     conn.commit()
-    return {"deferred": 1} if changed else {"superseded": 1}
+    return {"deferred": 1, "deferred_ingestion_lock": 1} if changed else {"superseded": 1}
 
 
 def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
@@ -186,7 +186,7 @@ def process_job(job: dict[str, Any], *, _capture=None) -> dict[str, int]:
                     where refresh_id=%s and status='running' and attempt_count=%s and started_at=%s""",
                     (job['refresh_id'],job['attempt_count'],job['started_at']))
                 conn.commit()
-            return {'deferred':1}
+            return {'deferred': 1, 'deferred_domain_lease': 1}
         adapter = BuiltinMarketplaceAdapter(source)
         result = adapter.fetch(
             AdapterRequest(
@@ -333,6 +333,10 @@ def run_batch(limit: int = 10, *, brands=None, source_names=None, baseline_only=
                 result = process_job(jobs[0])
                 key = 'deferred' if result.get('deferred') else 'superseded' if result.get('superseded') else 'completed'
                 local[key] = local.get(key, 0) + 1
+                if key == 'deferred':
+                    # Bounded aggregate reason counts; no source URLs or raw job metadata.
+                    for reason in ('deferred_domain_lease', 'deferred_ingestion_lock'):
+                        local[reason] = local.get(reason, 0) + int(result.get(reason, 0))
                 if key == 'completed':
                     for metric in ('pages_fetched', 'listings_extracted', 'listings_unpersisted', 'traversals_pending'):
                         local[metric] = local.get(metric, 0) + result.get(metric, 0)
@@ -354,7 +358,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--workers", type=int, default=1, help="Parallel source lanes (max 4); domain leases still apply")
     parser.add_argument("--fail-on-all-deferred", action="store_true",
-                        help="Exit nonzero when every claimed job was deferred; idle queues still succeed")
+                        help="Exit nonzero when claimed jobs defer without completion; idle queues still succeed")
     parser.add_argument('--brand',action='append',help='Limit recovery work to this make; repeatable')
     parser.add_argument('--source',action='append',help='Limit recovery to verified source names; repeatable')
     parser.add_argument('--baseline-only',action='store_true',help='Process India-wide make scans, excluding model/location demand jobs')
@@ -371,7 +375,7 @@ def main() -> None:
     if result["failed"]:
         raise SystemExit(1)
     if args.fail_on_all_deferred and result.get("deferred", 0) > 0 and result.get("completed", 0) == 0:
-        log.error("All claimed refresh jobs deferred; no inventory progress")
+        log.error("Refresh deferred without any completed job; no inventory progress")
         raise SystemExit(2)
 
 

@@ -23,6 +23,17 @@ class RefreshProgressGateTests(unittest.TestCase):
             self.run_cli({"completed": 0, "failed": 0, "deferred": 80})
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_reason_counters_and_superseded_do_not_mask_no_progress(self):
+        summary = {"completed": 0, "failed": 0, "deferred": 68,
+                   "deferred_domain_lease": 21, "deferred_ingestion_lock": 47,
+                   "superseded": 12}
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_cli(summary)
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_superseded_only_is_not_a_deferral(self):
+        self.assertIsNone(self.run_cli({"completed": 0, "failed": 0, "superseded": 3}))
+
     def test_partial_progress_remains_successful(self):
         self.assertIsNone(self.run_cli({"completed": 1, "failed": 0, "deferred": 79}))
 
