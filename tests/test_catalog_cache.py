@@ -185,3 +185,56 @@ def test_brand_discovery_failure_retains_metadata_and_backs_off(monkeypatch):
     assert not catalog._brand_refresh_pending
     assert catalog._brand_next_refresh>time.monotonic()
 
+@pytest.mark.parametrize('label', [
+    'just added',
+    'just added used GLS 400d',
+    'used GLE 300d 4matic lwb',
+    'pre-owned E-Class',
+    'Demo BMW X5',
+    'Certified Q5',
+])
+def test_model_catalog_rejects_listing_promotions_without_dropping_inventory(label):
+    # Only the customer-facing catalog projection is filtered.
+    assert catalog._sanitize_models([{'name': label, 'catalog_verified': 'observed_inventory'}]) == []
+
+
+def test_model_catalog_preserves_legitimate_families_and_trim_variants():
+    labels = ['E-Class', 'GLS', 'GLE', 'Q5', 'Q5 35 TDI Technology', 'X5', '5 Series']
+    models = catalog._sanitize_models([{'name': label} for label in labels])
+    assert {row['name'] for row in models} == set(labels)
+
+
+@pytest.mark.parametrize('brand,old_model,current_model', [
+    ('Mahindra','XUV700','XUV 7XO'), ('Skoda','Octavia','Octavia RS')])
+def test_live_catalogue_success_does_not_mask_failed_observed_lookup(monkeypatch,brand,old_model,current_model):
+    clock=[100];calls=[]
+    monkeypatch.setattr(catalog.time,'monotonic',lambda:clock[0])
+    def observed(_):
+        calls.append(1)
+        if len(calls)==1:raise catalog.ObservedCatalogUnavailable()
+        return [{'name':old_model,'catalog_verified':'observed_inventory'}]
+    monkeypatch.setattr(catalog,'observed_models',observed)
+    monkeypatch.setattr(catalog,'live_models',lambda _:[{'name':current_model}])
+    assert [row['name'] for row in catalog.catalog_models(brand)] == [current_model]
+    clock[0]=100.5
+    catalog.catalog_models(brand)
+    assert len(calls)==1
+    clock[0]=101.1
+    rows=catalog.catalog_models(brand)
+    assert len(calls)==2
+    assert {row['name'] for row in rows} == {old_model,current_model}
+    assert next(row for row in rows if row['name']==old_model)['catalog_verified']=='observed_inventory'
+
+
+def test_delayed_external_after_observed_failure_preserves_newer_success_expiry(monkeypatch):
+    key='skoda';clock=[100]
+    monkeypatch.setattr(catalog.time,'monotonic',lambda:clock[0])
+    catalog._cache_models(key,[],ttl=1)
+    def delayed(_):
+        clock[0]=101.1
+        catalog._cache_models(key,[{'name':'Octavia','catalog_verified':'observed_inventory'}])
+        return [{'name':'Octavia RS'}]
+    monkeypatch.setattr(catalog,'live_models',delayed)
+    catalog._refresh_models(key,'Skoda',[],True)
+    assert catalog._model_cache[key][0]==1001.1
+    assert {row['name'] for row in catalog.catalog_models('Skoda')}=={'Octavia','Octavia RS'}
