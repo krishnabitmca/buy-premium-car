@@ -142,3 +142,19 @@ def test_stale_failure_completion_cannot_fail_newer_claim(db):
     assert row["status"] == "running"
     assert row["started_at"] == new_start
     assert row["last_error"] != "stale worker error"
+
+
+def test_real_advisory_lock_retry_acquires_after_holder_commits(db, disposable_database, monkeypatch):
+    from src import inventory_refresh_worker as worker
+    with psycopg.connect(disposable_database,row_factory=dict_row) as holder:
+        assert holder.execute("select pg_try_advisory_xact_lock(731912, 1) as acquired").fetchone()["acquired"]
+        sleeps=[]
+        def release_holder(delay):
+            sleeps.append(delay)
+            holder.commit()
+        monkeypatch.setattr(worker.time,"sleep",release_holder)
+        with psycopg.connect(disposable_database,row_factory=dict_row) as contender:
+            with contender.cursor() as cur:
+                assert worker._acquire_ingestion_lock(cur)
+            assert sleeps==[0.25]
+            contender.rollback()

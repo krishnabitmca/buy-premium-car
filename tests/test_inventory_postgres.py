@@ -1004,6 +1004,31 @@ def test_observed_model_metadata_survives_expired_stock_without_restoring_it(db)
     assert search_inventory(query='Jaguar F-Pace',return_count=True)[2]==0
 
 
+def test_observed_catalog_distinct_pairs_preserve_case_and_evidence(db):
+    from api.catalog import observed_models
+    add_source(db)
+    disabled=add_source(db,'Disabled Dealer')
+    rows=[
+        vehicle(brand='Honda',model='City',url='https://fixture.invalid/catalog-city',
+                vin='WBA12345678901231'),
+        vehicle(brand='Honda',model='City',url='https://fixture.invalid/catalog-city-2',
+                vin='WBA12345678901232'),
+        vehicle(brand='Honda',model='Jazz',url='https://fixture.invalid/catalog-jazz',
+                vin='WBA12345678901233'),
+        vehicle(brand='Honda',model='Amaze',url='https://fixture.invalid/catalog-amaze',
+                vin='WBA12345678901234',source_name='Disabled Dealer'),
+        vehicle(brand='Honda',model='WR-V',url='https://fixture.invalid/catalog-wrv',
+                vin='WBA12345678901235'),
+    ]
+    assert ingest_vehicles(rows)['observations']==len(rows)
+    db.execute("update vehicles set brand='HONDA' where model='Jazz'")
+    db.execute("update sources set enabled=false where source_id=%s",(disabled,))
+    db.execute("update listings set last_verified_at=null where vehicle_id in "
+               "(select vehicle_id from vehicles where model='WR-V')")
+    db.commit()
+    assert {row['name'] for row in observed_models('honda')}=={'City','Jazz'}
+
+
 def old_renewal(db,condition='used'):
     from src.inventory_lifecycle import maintain,claim
     v=ingest(db,condition_signal=condition,source_listing_id='stock-1')
