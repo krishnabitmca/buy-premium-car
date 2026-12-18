@@ -16,19 +16,22 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    container:
-      image: mcr.microsoft.com/playwright/python:v1.55.0-noble
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
       - name: Install source-planner dependency
         run: python -m pip install PyYAML beautifulsoup4
       - name: Python syntax checks
         run: python -m py_compile api/search.py api/catalog.py src/live_marketplaces.py src/source_adapters.py src/inventory_refresh_worker.py src/used_inventory_frontier.py
+      - name: Hosted navigation retry unit tests
+        run: node --test tests/test_hosted_navigation.js tests/test_read_only_fetch.js
       - name: Parser diagnostic security regression tests
         run: python -m unittest -v tests.test_source_diagnostic_sanitization
       - name: Parser smoke tests
@@ -39,11 +42,21 @@ jobs:
         run: python -m unittest -v tests.test_worker_diagnostics
       - name: Ingestion contention regression tests
         run: python -m unittest -v tests.test_ingestion_lock_contention
+      - name: Cache E2E Chromium
+        id: e2e-browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ubuntu-24.04-${{ runner.arch }}-python-chromium-playwright-1.55.0
       - name: Install matching Playwright Python package
-        timeout-minutes: 5
+        timeout-minutes: 12
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: '1'
-        run: python -m pip install --disable-pip-version-check 'playwright==1.55.0'
+        run: |
+          python -m pip install --disable-pip-version-check 'playwright==1.55.0'
+          if [ "${{ steps.e2e-browser-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium
+          fi
       - name: Adversarial browser E2E test
         run: |
           python -m http.server 4173 --directory . >/tmp/carscanner-http.log 2>&1 &

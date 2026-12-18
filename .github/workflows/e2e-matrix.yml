@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   deterministic-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -31,18 +31,21 @@ jobs:
         run: |
           pytest -q tests/test_e2e_matrix.py
       - name: Run customer journey browser contract
+        # PRs are already browser-tested against their own local preview in qa-agent.
+        # Production outages must not fail an unrelated change before deployment.
+        if: github.event_name != 'pull_request'
         env:
           CARSCANNER_BASE_URL: https://buy-premium-car1.onrender.com/
         run: |
           EXPECTED_DEPLOYMENT_SHA="${{ github.event_name == 'push' && github.sha || '' }}" python scripts/wait_for_deployment.py
           npm init -y >/dev/null 2>&1
-          npm install --no-save playwright >/dev/null 2>&1
+          npm install --no-save playwright@1.55.0 >/dev/null 2>&1
           npx playwright install --with-deps chromium >/dev/null 2>&1
           node tests/browser_customer_journey.js
 
   production-contract:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -52,13 +55,10 @@ jobs:
         run: python scripts/production_e2e.py
 
   qa-agent:
-    # Use the pinned Playwright image with Chromium and system libraries already installed.
-    # This removes the slow, unreliable install-deps / browser download gate.
+    # Match the tested Ubuntu 24.04 runner and pinned browser package.
     # Preview access is limited to branches in this repository, never fork code.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    container:
-      image: mcr.microsoft.com/playwright:v1.55.0-noble
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     continue-on-error: false
     steps:
@@ -66,8 +66,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - uses: actions/setup-python@v5
-        if: github.event_name == 'pull_request'
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Start branch preview against approved test inventory
@@ -80,16 +79,24 @@ jobs:
           PORT: '8000'
         run: |
           test -n "$SOURCE_INTELLIGENCE_DATABASE_URL"
-          python -m ensurepip --upgrade
           python -m pip install -r requirements.txt
           python -m gunicorn --config gunicorn.conf.py wsgi:application > /tmp/carscanner-preview.log 2>&1 &
+      - name: Cache E2E Chromium
+        id: e2e-browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ubuntu-24.04-${{ runner.arch }}-python-chromium-playwright-1.55.0
       - name: Install pinned browser test package
-        timeout-minutes: 3
+        timeout-minutes: 12
         shell: bash
         run: |
           set -euxo pipefail
           npm init -y >/dev/null
           npm install --no-save --no-audit --no-fund playwright@1.55.0
+          if [ "${{ steps.e2e-browser-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install chromium
+          fi
           node -e "const {chromium}=require('playwright'); console.log(chromium.executablePath())"
       - name: Run comprehensive customer journey QA
         env:
