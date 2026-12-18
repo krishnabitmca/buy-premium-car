@@ -9,6 +9,9 @@ from src import inventory_refresh_worker as worker
 
 class IngestionLockContentionTests(unittest.TestCase):
     def setUp(self):
+        sleeper = patch.object(worker.time, "sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
         self.job = {
             "refresh_id": 7849, "attempt_count": 2,
             "started_at": datetime(2026, 10, 25, tzinfo=timezone.utc),
@@ -16,6 +19,27 @@ class IngestionLockContentionTests(unittest.TestCase):
             "brand": "", "model": "", "condition": "both",
             "destination_state": "", "metadata": {},
         }
+
+    def test_short_contention_retries_then_acquires(self):
+        cur = MagicMock()
+        cur.fetchone.side_effect = [{"acquired": False}, (False,), {"acquired": True}]
+        self.assertTrue(worker._acquire_ingestion_lock(cur))
+        self.assertEqual(cur.execute.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [0.25, 0.5])
+
+    def test_persistent_contention_is_bounded(self):
+        cur = MagicMock()
+        cur.fetchone.return_value = {"acquired": False}
+        self.assertFalse(worker._acquire_ingestion_lock(cur))
+        self.assertEqual(cur.execute.call_count, 4)
+        self.assertEqual(sum(c.args[0] for c in self.sleep.call_args_list), 1.75)
+
+    def test_missing_row_is_database_error_not_deferral(self):
+        cur = MagicMock()
+        cur.fetchone.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "advisory lock query returned no row"):
+            worker._acquire_ingestion_lock(cur)
+        self.sleep.assert_not_called()
 
     def test_deferral_is_fenced_and_preserves_attempt_budget(self):
         cur = MagicMock()
