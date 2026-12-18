@@ -16,41 +16,42 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.55.0-noble
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # Use the image's own Python/OpenSSL ABI, not a host tool-cache runtime.
+      - name: Prepare container Python
+        run: |
+          python3 -m venv /tmp/carscanner-verify-venv
+          /tmp/carscanner-verify-venv/bin/python -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+          echo "/tmp/carscanner-verify-venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
         with:
-          python-version: '3.12'
+          node-version: '20'
       - name: Install source-planner dependency
         run: python -m pip install PyYAML beautifulsoup4
       - name: Python syntax checks
-        run: python -m py_compile api/search.py api/catalog.py src/live_marketplaces.py
+        run: python -m py_compile api/search.py api/catalog.py src/live_marketplaces.py src/source_adapters.py src/inventory_refresh_worker.py src/used_inventory_frontier.py
       - name: Hosted navigation retry unit tests
         run: node --test tests/test_hosted_navigation.js
+      - name: Parser diagnostic security regression tests
+        run: python -m unittest -v tests.test_source_diagnostic_sanitization
       - name: Parser smoke tests
         run: python tests/test_live_marketplaces.py
       - name: Comprehensive QA tests
         run: python -m unittest -v tests.test_qa_comprehensive
       - name: Worker diagnostics artifact safety tests
         run: python -m unittest -v tests.test_worker_diagnostics
-      - name: Cache Playwright Chromium
-        id: playwright-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-1.55.0
-      - name: Install Playwright
-        timeout-minutes: 8
+      - name: Ingestion contention regression tests
+        run: python -m unittest -v tests.test_ingestion_lock_contention
+      - name: Install matching Playwright Python package
+        timeout-minutes: 5
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: '1'
-        run: |
-          python -m pip install --disable-pip-version-check 'playwright==1.55.0'
-          python -m playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium
-          fi
+        run: python -m pip install --disable-pip-version-check 'playwright==1.55.0'
       - name: Adversarial browser E2E test
         run: |
           python -m http.server 4173 --directory . >/tmp/carscanner-http.log 2>&1 &

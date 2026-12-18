@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   deterministic-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -31,18 +31,21 @@ jobs:
         run: |
           pytest -q tests/test_e2e_matrix.py
       - name: Run customer journey browser contract
+        # PRs are already browser-tested against their own local preview in qa-agent.
+        # Production outages must not fail an unrelated change before deployment.
+        if: github.event_name != 'pull_request'
         env:
           CARSCANNER_BASE_URL: https://buy-premium-car1.onrender.com/
         run: |
           EXPECTED_DEPLOYMENT_SHA="${{ github.event_name == 'push' && github.sha || '' }}" python scripts/wait_for_deployment.py
           npm init -y >/dev/null 2>&1
-          npm install --no-save playwright >/dev/null 2>&1
+          npm install --no-save playwright@1.55.0 >/dev/null 2>&1
           npx playwright install --with-deps chromium >/dev/null 2>&1
           node tests/browser_customer_journey.js
 
   production-contract:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -56,9 +59,9 @@ jobs:
     # This removes the slow, unreliable install-deps / browser download gate.
     # Preview access is limited to branches in this repository, never fork code.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
-      image: mcr.microsoft.com/playwright:v1.55.0-noble
+      image: mcr.microsoft.com/playwright/python:v1.55.0-noble
     timeout-minutes: 30
     continue-on-error: false
     steps:
@@ -66,10 +69,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - uses: actions/setup-python@v5
+      - name: Prepare container Python
         if: github.event_name == 'pull_request'
-        with:
-          python-version: "3.12"
+        run: |
+          python3 -m venv /tmp/carscanner-preview-venv
+          /tmp/carscanner-preview-venv/bin/python -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+          echo "/tmp/carscanner-preview-venv/bin" >> "$GITHUB_PATH"
       - name: Start branch preview against approved test inventory
         if: github.event_name == 'pull_request'
         env:
@@ -80,7 +85,6 @@ jobs:
           PORT: '8000'
         run: |
           test -n "$SOURCE_INTELLIGENCE_DATABASE_URL"
-          python -m ensurepip --upgrade
           python -m pip install -r requirements.txt
           python -m gunicorn --config gunicorn.conf.py wsgi:application > /tmp/carscanner-preview.log 2>&1 &
       - name: Install pinned browser test package
