@@ -110,22 +110,28 @@ def _observed_model_names(brand,rows):
     return _sanitize_models([*derived,*rows])
 
 
-def _cache_models(key,models,ttl=900,*,merge=False):
+def _cache_models(key,models,ttl=900,*,merge=False,preserve_expiry=False):
     with _model_cache_lock:
+        previous=_model_cache.get(key)
         if merge:
-            previous=_model_cache.get(key)
             # A slow external response must not replace a newer observed lookup
             # or its canonical family spelling with captured older metadata.
             models=_sanitize_models([*(previous[1] if previous else []),*models])
-        _model_cache[key]=(time.monotonic()+ttl,models)
+        expiry=previous[0] if preserve_expiry and previous else time.monotonic()+ttl
+        _model_cache[key]=(expiry,models)
         _model_cache.move_to_end(key)
         while len(_model_cache)>64:_model_cache.popitem(last=False)
 
 
-def _refresh_models(key,brand,observed):
+def _refresh_models(key,brand,observed,observed_failed=False):
     try:
         models=_sanitize_models([*live_models(brand),*observed])
-        if models:_cache_models(key,models,merge=True)
+        if models:
+            # External metadata is useful even if the observed lookup failed,
+            # but it must not postpone the short observed retry. A newer
+            # successful observed lookup retains its own expiry.
+            _cache_models(key,models,ttl=1 if observed_failed else 900,merge=True,
+                          preserve_expiry=observed_failed)
         else:
             with _model_cache_lock:previous=_model_cache.get(key)
             if previous is None:_cache_models(key,[],ttl=30)
@@ -148,7 +154,7 @@ def _load_observed_models(key,brand):
             enrich=key not in _enrichment_pending and len(_enrichment_pending)<16
             if enrich:_enrichment_pending.add(key)
         if enrich:
-            try:_model_refresh.submit(_refresh_models,key,brand,observed)
+            try:_model_refresh.submit(_refresh_models,key,brand,observed,failed)
             except Exception:
                 with _model_cache_lock:_enrichment_pending.discard(key)
     finally:
