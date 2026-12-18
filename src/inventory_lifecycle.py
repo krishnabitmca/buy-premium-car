@@ -196,6 +196,7 @@ def run_cycle(limit=10):
         prior=conn.execute('select max(started_at) as last_start from inventory_pipeline_runs').fetchone()['last_start']
         conn.execute('insert into inventory_pipeline_runs(run_id) values(%s)',(run_id,));conn.commit()
     summary={}
+    status='failed'  # Preserve a failed run marker even on interruption.
     try:
         summary=maintain()
         # This is the interval since the previous lifecycle run, not a refresh-worker heartbeat.
@@ -209,8 +210,8 @@ def run_cycle(limit=10):
             if not job:job=claim('used' if condition=='demo' else 'demo')
             if not job:continue
             outcome=revalidate(job);summary[outcome]=summary.get(outcome,0)+1
-        status='degraded' if any(summary.get(k) for k in ('error','inconclusive','missing','condition_unverified')) or (summary['lifecycle_run_gap_seconds'] or 0)>3600 else 'ok'
-    except Exception as exc:
+        status='degraded' if any(summary.get(k) for k in ('error','inconclusive','missing','condition_unverified','deferred')) or (summary['lifecycle_run_gap_seconds'] or 0)>3600 else 'ok'
+    except BaseException as exc:
         summary['fatal_error']=type(exc).__name__;status='failed'
         raise
     finally:

@@ -92,3 +92,33 @@ def test_incomplete_evidence_exists_before_lifecycle_work(monkeypatch, tmp_path)
     with pytest.raises(KeyboardInterrupt):
         lifecycle.main()
     assert json.loads(path.read_text(encoding='utf-8'))['status'] == 'incomplete'
+
+
+@pytest.mark.parametrize('outcome,expected', [('deferred','degraded'), ('available','ok'), (None,'ok')])
+def test_lifecycle_status_distinguishes_deferred_from_idle(monkeypatch,outcome,expected):
+    from unittest.mock import MagicMock
+    connection=MagicMock()
+    connection.__enter__.return_value=connection
+    connection.execute.return_value.fetchone.return_value={'last_start':None}
+    monkeypatch.setattr(lifecycle,'_connect',lambda:connection)
+    monkeypatch.setattr(lifecycle,'require_database',lambda:None)
+    monkeypatch.setattr(lifecycle,'maintain',lambda:{'expired':0})
+    monkeypatch.setattr(lifecycle,'claim',lambda *_: {'listing_id':'fixture'} if outcome else None)
+    monkeypatch.setattr(lifecycle,'revalidate',lambda _:outcome)
+    lifecycle.run_cycle(1)
+    assert connection.execute.call_args.args[1][0]==expected
+
+
+def test_lifecycle_interruption_preserves_failed_run_and_original_exception(monkeypatch):
+    from unittest.mock import MagicMock
+    connection=MagicMock()
+    connection.__enter__.return_value=connection
+    connection.execute.return_value.fetchone.return_value={'last_start':None}
+    monkeypatch.setattr(lifecycle,'_connect',lambda:connection)
+    monkeypatch.setattr(lifecycle,'require_database',lambda:None)
+    def interrupted():raise KeyboardInterrupt()
+    monkeypatch.setattr(lifecycle,'maintain',interrupted)
+    with pytest.raises(KeyboardInterrupt):lifecycle.run_cycle(1)
+    args=connection.execute.call_args.args[1]
+    assert args[0]=='failed'
+    assert json.loads(args[1])['fatal_error']=='KeyboardInterrupt'
