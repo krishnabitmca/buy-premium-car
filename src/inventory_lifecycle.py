@@ -41,13 +41,11 @@ def maintain(limit=1000):
     """Expire offers without deleting history and enroll oldest individual URLs."""
     cap=global_expiry_minutes()
     with _connect() as conn,conn.cursor() as cur:
-        cur.execute("""with expired as (
-            select l.listing_id from listings l join sources s using(source_id) where l.status='active'
-            and (l.last_verified_at is null or l.last_verified_at<now()-make_interval(mins=>"""+expiry_sql()+"""))
-            order by l.last_verified_at asc nulls first,l.listing_id limit %s for update of l skip locked)
-            update listings l set status='stale',freshness_state='expired'
-            from expired e where e.listing_id=l.listing_id""",(cap,cap,max(1,min(int(limit),10000))))
-        expired=cur.rowcount
+        # Enroll/recover first: these statements do not mutate canonical search data.
+        # Expiration triggers the singleton search projection revision fence, so
+        # run it last to avoid holding that row lock during the expensive queue work.
+        # Both active and stale rows are eligible for enrollment; all three writes
+        # remain in the same transaction with the original predicates and limits.
         cur.execute("""insert into inventory_listing_refresh(listing_id,due_at)
             select l.listing_id,coalesce(l.last_verified_at,'epoch')+
                 make_interval(mins=>least(s.freshness_target_minutes,case when l.condition='demo' then 180 else 360 end))
@@ -66,6 +64,13 @@ def maintain(limit=1000):
             lease_expires_at=null,last_error='worker lease expired',due_at=now()
             where status='running' and lease_expires_at<=now()""")
         recovered=cur.rowcount
+        cur.execute("""with expired as (
+            select l.listing_id from listings l join sources s using(source_id) where l.status='active'
+            and (l.last_verified_at is null or l.last_verified_at<now()-make_interval(mins=>"""+expiry_sql()+"""))
+            order by l.last_verified_at asc nulls first,l.listing_id limit %s for update of l skip locked)
+            update listings l set status='stale',freshness_state='expired'
+            from expired e where e.listing_id=l.listing_id""",(cap,cap,max(1,min(int(limit),10000))))
+        expired=cur.rowcount
         conn.commit()
     return {'expired':expired,'enrolled':enrolled,'recovered':recovered}
 
