@@ -1044,7 +1044,8 @@ def test_lifecycle_expiry_uses_source_and_demo_policy_without_deleting_history(d
     db.execute("update listings set last_verified_at=now()-interval '36 hours'");db.commit()
     assert search_inventory(condition='used',return_count=True)[2]==1
     assert search_inventory(condition='demo',return_count=True)[2]==0
-    assert maintain()['expired']==1
+    assert maintain()=={'expired':1,'enrolled':2,'recovered':0}
+    assert db.execute("select count(*) as n from inventory_listing_refresh").fetchone()['n']==2
     assert db.execute('select count(*) as n from vehicle_observations').fetchone()['n']==2
     db.execute('update sources set expire_after_minutes=60');db.commit()
     assert search_inventory(condition='used',return_count=True)[2]==0
